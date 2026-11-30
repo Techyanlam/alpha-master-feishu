@@ -3135,6 +3135,114 @@ def main():
                          ensure_ascii=False))
         return 0
 
+    if cmd == "import-customers":
+        # Bulk-import customers into 客戶 from a JSON list passed as the
+        # single arg: [{"n": name, "a": address, "c": contact, "p": phone,
+        # "e": email}, ...]. Skips names already in the table (normalized:
+        # whitespace-collapsed + casefold). Idempotent: re-running creates
+        # nothing new. Each create retries transient Feishu failures
+        # (429/5xx/5000) up to 3 times. Output prints names + record ids +
+        # counts only — never emails, phones or addresses (workflow logs
+        # live on a public repo).
+        import re as _re
+        raw = sys.argv[3] if len(sys.argv) > 3 else ""
+        try:
+            rows = json.loads(raw)
+        except Exception as e:
+            print(json.dumps({"stage": "import-customers", "result": "REFUSED",
+                              "reason": f"arg is not valid JSON: {e}"},
+                             ensure_ascii=False))
+            return 2
+        if (not isinstance(rows, list) or not rows
+                or not all(isinstance(r, dict) and (r.get("n") or "").strip()
+                           for r in rows)):
+            print(json.dumps({"stage": "import-customers", "result": "REFUSED",
+                              "reason": "arg must be a non-empty JSON list of "
+                                        "{n,a,c,p,e} objects"},
+                             ensure_ascii=False))
+            return 2
+        tables = list_tables(token, app_token)
+        by_name = {t["name"]: t["table_id"]
+                   for t in tables.get("data", {}).get("items", [])}
+        cust_tid = by_name.get("客戶")
+        if not cust_tid:
+            print(json.dumps({"stage": "import-customers", "result": "REFUSED",
+                              "reason": "missing table", "tables": sorted(by_name)},
+                             ensure_ascii=False))
+            return 1
+
+        def all_records(tid):
+            out, page_token = [], None
+            while True:
+                url = (f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}"
+                       f"/records?page_size=100")
+                if page_token:
+                    url += f"&page_token={page_token}"
+                res = call("GET", url, token)
+                if res.get("code") != 0:
+                    return None
+                d = res.get("data", {})
+                out.extend(d.get("items") or [])
+                if not d.get("has_more"):
+                    return out
+                page_token = d.get("page_token")
+
+        existing = all_records(cust_tid)
+        if existing is None:
+            print(json.dumps({"stage": "import-customers", "result": "FAILED",
+                              "reason": "list records failed"}, ensure_ascii=False))
+            return 1
+
+        def norm(s):
+            return _re.sub(r"\s+", " ", (s or "").strip()).casefold()
+
+        have = {norm((r.get("fields") or {}).get("公司名稱")) for r in existing}
+        TRANSIENT = {429, 500, 502, 503, 504, 5000}
+
+        def create_with_retry(fields):
+            res = None
+            for _ in range(3):
+                res = call("POST",
+                           f"{BASE}/bitable/v1/apps/{app_token}/tables/{cust_tid}/records",
+                           token, payload={"fields": fields})
+                if res.get("code") == 0 or res.get("code") not in TRANSIENT:
+                    return res
+                time.sleep(5)
+            return res
+
+        created, skipped, failed = [], [], []
+        for r in rows:
+            name = (r.get("n") or "").strip()
+            if norm(name) in have:
+                skipped.append(name)
+                continue
+            fields = {"公司名稱": name}
+            for key, field in (("a", "地址"), ("c", "聯絡人"),
+                               ("p", "電話"), ("e", "電郵")):
+                if (r.get(key) or "").strip():
+                    fields[field] = r[key].strip()
+            res = create_with_retry(fields)
+            if res.get("code") != 0:
+                failed.append({"name": name, "code": res.get("code"),
+                               "msg": str(res.get("msg"))[:200]})
+                continue
+            rid = ((res.get("data") or {}).get("record") or {}).get("record_id")
+            created.append({"name": name, "record_id": rid})
+            have.add(norm(name))
+        after = all_records(cust_tid)
+        verified = None
+        if after is not None:
+            names_after = {norm((r.get("fields") or {}).get("公司名稱"))
+                           for r in after}
+            verified = sum(1 for c in created if norm(c["name"]) in names_after)
+        print(json.dumps({"stage": "import-customers", "total": len(rows),
+                          "created": created, "skipped": skipped,
+                          "failed": failed, "verified_created": verified,
+                          "customers_total":
+                              len(after) if after is not None else None},
+                         ensure_ascii=False))
+        return 0 if not failed else 1
+
     print(f"unknown command: {cmd}")
     return 2
 
