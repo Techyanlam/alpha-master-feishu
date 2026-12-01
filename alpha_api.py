@@ -3511,7 +3511,10 @@ def main():
         import re as _re
         from datetime import datetime as _dt, timezone as _tz, timedelta as _td
         HKT = _tz(_td(hours=8))
-        TRANSIENT = {429, 500, 502, 503, 504, 5000}
+        # 1254607 = 'Data not ready, please try again later' — Feishu
+        # rebuilding a table's index; retry with backoff, it
+        # usually clears on its own (run #98, 2026-12-01).
+        TRANSIENT = {429, 500, 502, 503, 504, 5000, 1254607}
         MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         raw_arg = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
@@ -3602,11 +3605,12 @@ def main():
                 if page_token:
                     url += f"&page_token={page_token}"
                 res = None
-                for _ in range(3):
+                for attempt, delay in enumerate((0, 5, 15, 30, 60)):
+                    if attempt:
+                        time.sleep(delay)
                     res = call("GET", url, token)
                     if res.get("code") == 0 or res.get("code") not in TRANSIENT:
                         break
-                    time.sleep(5)
                 if res.get("code") != 0:
                     last_list_error["table"] = tid
                     last_list_error["code"] = res.get("code")
