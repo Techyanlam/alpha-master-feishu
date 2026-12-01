@@ -50,6 +50,8 @@ Commands:
   build-quotation-table        Create the 報價 table for the Quotation
                                independent module (2026-11-22). Idempotent.
   build-users-table            Create the 使用者 table for the website
+  build-statement-table        Create the 對帳單 (Statement) table + view
+  seed-statement-protato       Seed the first statement row (Protato Oct 2026)
                                username login (2026-11-23) + seed accounts
                                (admin/IT/Iris/Johnson/Queenie, no passwords —
                                hashes are seeded via the Worker). Idempotent.
@@ -3242,6 +3244,242 @@ def main():
                               len(after) if after is not None else None},
                          ensure_ascii=False))
         return 0 if not failed else 1
+
+    if cmd == "build-statement-table":
+        # New table 對帳單 (2026-12-01, monthly Statement template per the
+        # 2026-11-20 client meeting; format from the Protato 2026-10
+        # Revised statement PDF Yan supplied 2026-12-01). One row per
+        # customer per statement period; invoice lines link to 發票.
+        # Idempotent: table/fields/view are reused, never duplicated.
+        TABLE_NAME = "對帳單"
+        CUST_TID = "tblR42JpV1DVmhzo"   # 客戶
+        INV_TID = "tblqo9FDkc2jD3tP"    # 發票
+        DATE_PROP = {"auto_fill": False, "date_formatter": "yyyy/MM/dd"}
+        NUM_PROP = {"formatter": "0.00"}
+        FIELDS = [
+            ("對帳單編號", 1, None),
+            ("客戶", 21, {"table_id": CUST_TID, "back_field_name": "對帳單"}),
+            ("結算日期", 5, DATE_PROP),
+            ("報告日期", 5, DATE_PROP),
+            ("貨幣", 3, {"options": [{"name": "HKD", "color": 0},
+                                    {"name": "USD", "color": 1},
+                                    {"name": "CNY", "color": 2},
+                                    {"name": "EUR", "color": 3}]}),
+            ("發票", 21, {"table_id": INV_TID, "back_field_name": "對帳單"}),
+            ("對帳明細", 1, None),
+            ("應收總額", 2, NUM_PROP),
+            ("當月未收", 2, NUM_PROP),
+            ("上月未收", 2, NUM_PROP),
+            ("兩個月前未收", 2, NUM_PROP),
+            ("三個月前未收", 2, NUM_PROP),
+            ("三個月以上未收", 2, NUM_PROP),
+            ("狀態", 3, {"options": [{"name": "草稿", "color": 0},
+                                    {"name": "已發送", "color": 1},
+                                    {"name": "已收款", "color": 2}]}),
+            ("備註", 1, None),
+            ("建立人", 1003, None),
+            ("建立時間", 1001, {"date_formatter": "yyyy/MM/dd HH:mm"}),
+        ]
+        tables = list_tables(token, app_token)
+        by_name = {t["name"]: t["table_id"]
+                   for t in tables.get("data", {}).get("items", [])}
+        if TABLE_NAME in by_name:
+            tid = by_name[TABLE_NAME]
+            is_new = False
+            print(json.dumps({"stage": "build-statement-table", "table": TABLE_NAME,
+                              "result": "EXISTS-REUSE", "table_id": tid},
+                             ensure_ascii=False))
+        else:
+            res = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables",
+                       token, payload={"table": {"name": TABLE_NAME}})
+            if res.get("code") != 0:
+                print(json.dumps({"stage": "build-statement-table", "table": TABLE_NAME,
+                                  "code": res.get("code"), "msg": res.get("msg")},
+                                 ensure_ascii=False))
+                return 1
+            tid = res["data"]["table_id"]
+            is_new = True
+            print(json.dumps({"stage": "build-statement-table", "table": TABLE_NAME,
+                              "result": "CREATED", "table_id": tid},
+                             ensure_ascii=False))
+        fres = call("GET", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/fields?page_size=100", token)
+        items = fres.get("data", {}).get("items", []) if fres.get("code") == 0 else []
+        existing = {f["field_name"] for f in items}
+        todo = list(FIELDS)
+        if is_new and len(items) == 1 and items[0].get("type") == 1 and todo and todo[0][1] == 1:
+            fid = items[0]["field_id"]
+            res = call("PUT", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/fields/{fid}",
+                       token, payload={"field_name": todo[0][0], "type": 1})
+            print(json.dumps({"stage": "build-statement-table", "field": todo[0][0],
+                              "result": "REUSE-PRIMARY-FIELD",
+                              "code": res.get("code"), "msg": res.get("msg")},
+                             ensure_ascii=False))
+            todo = todo[1:]
+            existing.add(FIELDS[0][0])
+        ok = True
+        for name, ftype, prop in todo:
+            if name in existing:
+                print(json.dumps({"stage": "build-statement-table", "field": name,
+                                  "result": "EXISTS-SKIP"}, ensure_ascii=False))
+                continue
+            payload = {"field_name": name, "type": ftype}
+            if prop is not None:
+                payload["property"] = prop
+            res = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/fields",
+                       token, payload=payload)
+            print(json.dumps({"stage": "build-statement-table", "field": name,
+                              "type": ftype, "code": res.get("code"),
+                              "msg": res.get("msg"),
+                              "field_id": (res.get("data", {}) or {}).get("field", {}).get("field_id")},
+                             ensure_ascii=False))
+            ok = ok and res.get("code") == 0
+        # Grid view 對帳單一覽. Sort/group cannot be set via the public
+        # API (only filter_info / hidden_fields / hierarchy_config) — set
+        # them in the Base UI afterwards if needed.
+        VIEW_NAME = "對帳單一覽"
+        view_ok = False
+        vres = call("GET", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/views?page_size=100", token)
+        vitems = []
+        if vres.get("code") == 0:
+            vitems = (vres.get("data", {}) or {}).get("items", []) or []
+        vnames = [v.get("view_name") for v in vitems]
+        if VIEW_NAME in vnames:
+            view_ok = True
+            print(json.dumps({"stage": "build-statement-table", "view": VIEW_NAME,
+                              "result": "EXISTS-SKIP",
+                              "view_id": next((v.get("view_id") for v in vitems
+                                               if v.get("view_name") == VIEW_NAME), None)},
+                             ensure_ascii=False))
+        else:
+            cres = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/views",
+                        token, payload={"view_name": VIEW_NAME, "view_type": "grid"})
+            vid = ((cres.get("data", {}) or {}).get("view") or {}).get("view_id")
+            view_ok = cres.get("code") == 0
+            print(json.dumps({"stage": "build-statement-table", "view": VIEW_NAME,
+                              "result": "CREATED" if view_ok else "FAILED",
+                              "code": cres.get("code"), "msg": cres.get("msg"),
+                              "view_id": vid}, ensure_ascii=False))
+        print(json.dumps({"stage": "build-statement-table-done", "table": TABLE_NAME,
+                          "table_id": tid, "field_count": len(FIELDS),
+                          "views": vnames if VIEW_NAME in vnames else vnames + [VIEW_NAME],
+                          "view_ok": view_ok},
+                         ensure_ascii=False))
+        return 0 if (ok and view_ok) else 1
+
+    if cmd == "seed-statement-protato":
+        # First statement row: PROTATO FITNESS LIMITED, as at 31/10/2026,
+        # transcribed from the Protato 2026-10 Revised statement PDF Yan
+        # supplied 2026-12-01. The 6 October invoices predate the system
+        # and are not in the Base, so the 發票 link stays empty and the
+        # lines are kept verbatim in 對帳明細. Idempotent: skips if a row
+        # with 對帳單編號 STM-202610-001 already exists.
+        import re as _re
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+        tables = list_tables(token, app_token)
+        by_name = {t["name"]: t["table_id"]
+                   for t in tables.get("data", {}).get("items", [])}
+        st_tid = by_name.get("對帳單")
+        cust_tid = by_name.get("客戶")
+        if not st_tid or not cust_tid:
+            print(json.dumps({"stage": "seed-statement-protato", "result": "REFUSED",
+                              "reason": "missing table",
+                              "tables": sorted(by_name)}, ensure_ascii=False))
+            return 1
+
+        def all_records(tid):
+            out, page_token = [], None
+            while True:
+                url = (f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}"
+                       f"/records?page_size=100")
+                if page_token:
+                    url += f"&page_token={page_token}"
+                res = call("GET", url, token)
+                if res.get("code") != 0:
+                    return None
+                d = res.get("data", {})
+                out.extend(d.get("items") or [])
+                if not d.get("has_more"):
+                    return out
+                page_token = d.get("page_token")
+
+        def norm(s):
+            return _re.sub(r"\s+", " ", (s or "").strip()).casefold()
+
+        def hkt_ms(y, m, d):
+            hkt = _tz(_td(hours=8))
+            return int(_dt(y, m, d, 0, 0, tzinfo=hkt).timestamp() * 1000)
+
+        STMT_NO = "STM-202610-001"
+        existing = all_records(st_tid)
+        if existing is None:
+            print(json.dumps({"stage": "seed-statement-protato", "result": "FAILED",
+                              "reason": "list statements failed"}, ensure_ascii=False))
+            return 1
+        have = {(r.get("fields") or {}).get("對帳單編號") for r in existing}
+        if STMT_NO in have:
+            print(json.dumps({"stage": "seed-statement-protato", "result": "EXISTS-SKIP",
+                              "statement_no": STMT_NO}, ensure_ascii=False))
+            return 0
+        customers = all_records(cust_tid)
+        if customers is None:
+            print(json.dumps({"stage": "seed-statement-protato", "result": "FAILED",
+                              "reason": "list customers failed"}, ensure_ascii=False))
+            return 1
+        protato = next((r for r in customers
+                        if norm((r.get("fields") or {}).get("公司名稱")) == "protato fitness limited"),
+                       None)
+        if not protato:
+            print(json.dumps({"stage": "seed-statement-protato", "result": "FAILED",
+                              "reason": "PROTATO FITNESS LIMITED not in 客戶"},
+                             ensure_ascii=False))
+            return 1
+        detail = "\n".join([
+            "8-Oct-2026 AML2610017 #82195 1,300.00",
+            "10-Oct-2026 AML2610018 #82167 1,088.65",
+            "16-Oct-2026 AML2610023 #90178 3,660.00",
+            "20-Oct-2026 AML2610040 #90709 5,213.00",
+            "20-Oct-2026 AML2610041 #90710 1,521.09",
+            "22-Oct-2026 AML2610050 1 PKG 702.00",
+        ])
+        fields = {
+            "對帳單編號": STMT_NO,
+            "客戶": [protato["record_id"]],
+            "結算日期": hkt_ms(2026, 10, 31),
+            "報告日期": hkt_ms(2026, 11, 23),
+            "貨幣": "HKD",
+            "對帳明細": detail,
+            "應收總額": 13484.74,
+            "當月未收": 13484.74,
+            "上月未收": 0,
+            "兩個月前未收": 0,
+            "三個月前未收": 0,
+            "三個月以上未收": 0,
+            "狀態": "草稿",
+            "備註": "來源：Protato 2026-10 Revised 對帳單 PDF（2026-11-23）；6 張 10 月單唔喺 Base 入面，發票連結留空，明細見「對帳明細」欄。",
+        }
+        res = call("POST",
+                   f"{BASE}/bitable/v1/apps/{app_token}/tables/{st_tid}/records",
+                   token, payload={"fields": fields})
+        if res.get("code") != 0:
+            print(json.dumps({"stage": "seed-statement-protato", "result": "FAILED",
+                              "code": res.get("code"), "msg": res.get("msg")},
+                             ensure_ascii=False))
+            return 1
+        rid = ((res.get("data") or {}).get("record") or {}).get("record_id")
+        after = all_records(st_tid)
+        verified = None
+        if after is not None:
+            verified = any((r.get("fields") or {}).get("對帳單編號") == STMT_NO
+                           for r in after)
+        print(json.dumps({"stage": "seed-statement-protato", "result": "CREATED",
+                          "statement_no": STMT_NO,
+                          "customer": "PROTATO FITNESS LIMITED",
+                          "customer_record_id": protato["record_id"],
+                          "record_id": rid, "total_due": 13484.74,
+                          "verified": verified,
+                          "statements_total": len(after) if after is not None else None},
+                         ensure_ascii=False))
+        return 0
 
     print(f"unknown command: {cmd}")
     return 2
