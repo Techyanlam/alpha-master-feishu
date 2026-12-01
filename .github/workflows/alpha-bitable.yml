@@ -7,6 +7,9 @@
 name: Alpha Bitable API
 
 on:
+  # Daily 09:00 HKT: auto-generate last month's statements (idempotent — no-ops once that month's statements exist; a missed day self-heals the next day).
+  schedule:
+    - cron: '0 1 * * *'
   workflow_dispatch:
     inputs:
       command:
@@ -46,5 +49,5 @@ jobs:
         env:
           ALPHA_APP_ID: ${{ secrets.ALPHA_APP_ID }}
           ALPHA_APP_SECRET: ${{ secrets.ALPHA_APP_SECRET }}
-          CMD: ${{ inputs.command }}
+          CMD: ${{ inputs.command || 'generate-statements' }}
           ARG: ${{ inputs.arg }}
