@@ -3511,6 +3511,7 @@ def main():
         import re as _re
         from datetime import datetime as _dt, timezone as _tz, timedelta as _td
         HKT = _tz(_td(hours=8))
+        TRANSIENT = {429, 500, 502, 503, 504, 5000}
         MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         raw_arg = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
@@ -3589,15 +3590,27 @@ def main():
                               "tables": sorted(by_name)}, ensure_ascii=False))
             return 1
 
+        last_list_error = {}
+
         def all_records(tid):
+            # Retries transient Feishu failures (429/5xx/5000 rate limit)
+            # up to 3 times per page; records which table failed.
             out, page_token = [], None
             while True:
                 url = (f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}"
                        f"/records?page_size=100")
                 if page_token:
                     url += f"&page_token={page_token}"
-                res = call("GET", url, token)
+                res = None
+                for _ in range(3):
+                    res = call("GET", url, token)
+                    if res.get("code") == 0 or res.get("code") not in TRANSIENT:
+                        break
+                    time.sleep(5)
                 if res.get("code") != 0:
+                    last_list_error["table"] = tid
+                    last_list_error["code"] = res.get("code")
+                    last_list_error["msg"] = str(res.get("msg"))[:200]
                     return None
                 d = res.get("data", {})
                 out.extend(d.get("items") or [])
@@ -3611,7 +3624,10 @@ def main():
         existing = all_records(st_tid)
         if invoices is None or cases is None or customers is None or existing is None:
             print(json.dumps({"stage": "generate-statements", "result": "FAILED",
-                              "reason": "list records failed"}, ensure_ascii=False))
+                              "reason": "list records failed",
+                              "table": last_list_error.get("table"),
+                              "code": last_list_error.get("code"),
+                              "msg": last_list_error.get("msg")}, ensure_ascii=False))
             return 1
         case_map = {}
         for r in cases:
@@ -3682,7 +3698,6 @@ def main():
                 "hawb": (case["hawb"] or "").strip(), "total": total,
             })
         BUCKETS = ["當月未收", "上月未收", "兩個月前未收", "三個月前未收", "三個月以上未收"]
-        TRANSIENT = {429, 500, 502, 503, 504, 5000}
 
         def create_with_retry(fields):
             res = None
