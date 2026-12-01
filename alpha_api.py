@@ -52,6 +52,8 @@ Commands:
   build-users-table            Create the 使用者 table for the website
   build-statement-table        Create the 對帳單 (Statement) table + view
   seed-statement-protato       Seed the first statement row (Protato Oct 2026)
+  generate-statements          Monthly auto-generate statements from
+                               last month's unpaid customer invoices
                                username login (2026-11-23) + seed accounts
                                (admin/IT/Iris/Johnson/Queenie, no passwords —
                                hashes are seeded via the Worker). Idempotent.
@@ -3277,6 +3279,11 @@ def main():
                                     {"name": "已發送", "color": 1},
                                     {"name": "已收款", "color": 2}]}),
             ("備註", 1, None),
+            ("客戶名稱", 1, None),
+            ("客戶地址", 1, None),
+            ("聯絡人", 1, None),
+            ("對帳單檔案", 17, None),
+            ("DocG process", 1, None),
             ("建立人", 1003, None),
             ("建立時間", 1001, {"date_formatter": "yyyy/MM/dd HH:mm"}),
         ]
@@ -3480,6 +3487,290 @@ def main():
                           "statements_total": len(after) if after is not None else None},
                          ensure_ascii=False))
         return 0
+
+    if cmd == "generate-statements":
+        # Monthly statements (2026-12-01, Yan: every month 1st, auto-generate
+        # from last month's customer invoices, same format as the Protato
+        # 2026-10 statement; the PDF is produced by the DocuGenius template
+        # bound to 對帳單, which fires on each new row).
+        # Usage: generate-statements ["" | "dry" | "YYYY-MM" | "YYYY-MM:dry"]
+        #   ""            -> last month (HKT today minus 1 month), write rows
+        #   "dry"         -> preview last month, write nothing
+        #   "YYYY-MM"     -> that month, write rows
+        #   "YYYY-MM:dry" -> preview that month, write nothing
+        # A statement lists every UNPAID customer invoice dated on/before
+        # the month-end as-at date (older unpaid invoices carry forward
+        # into the aging buckets); paid and supplier invoices are not
+        # listed. One row per (customer, currency). Idempotent: a
+        # (customer, currency, month) that already has a statement is
+        # skipped; numbers STM-YYYYMM-NNN continue from the max already in
+        # the table for that month. Scheduled runs should call this daily
+        # (the 1st may be missed by the scheduler); non-1st runs no-op
+        # once the month's statements exist.
+        import calendar as _cal
+        import re as _re
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+        HKT = _tz(_td(hours=8))
+        MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        raw_arg = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
+        dry = False
+        target = None
+        if raw_arg:
+            parts = raw_arg.split(":")
+            if parts[-1] == "dry":
+                dry = True
+                parts = parts[:-1]
+            if parts:
+                m = _re.fullmatch(r"(\d{4})-(\d{2})", parts[0])
+                if not m or not 1 <= int(m.group(2)) <= 12 or len(parts) > 1:
+                    print(json.dumps({"stage": "generate-statements", "result": "REFUSED",
+                                      "reason": "arg must be '', 'dry', 'YYYY-MM' or 'YYYY-MM:dry'"},
+                                     ensure_ascii=False))
+                    return 2
+                target = (int(m.group(1)), int(m.group(2)))
+        today = _dt.now(HKT).date()
+        if target is None:
+            y, mo = today.year, today.month - 1
+            if mo == 0:
+                y, mo = y - 1, 12
+            target = (y, mo)
+        ty, tmo = target
+        as_at = _dt(ty, tmo, _cal.monthrange(ty, tmo)[1], tzinfo=HKT).date()
+
+        def hkt_ms(d):
+            return int(_dt(d.year, d.month, d.day, 0, 0, tzinfo=HKT).timestamp() * 1000)
+
+        def hkt_date(ms):
+            if isinstance(ms, list):
+                ms = ms[0] if ms else None
+            if not isinstance(ms, (int, float)):
+                return None
+            return _dt.fromtimestamp(ms / 1000, tz=_tz.utc).astimezone(HKT).date()
+
+        def sel(v):
+            if isinstance(v, dict):
+                return v.get("name") or v.get("text") or ""
+            return v or ""
+
+        def to_num(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def norm(s):
+            return _re.sub(r"\s+", " ", (s or "").strip()).casefold()
+
+        def link_ids(v):
+            out = []
+            items = v if isinstance(v, list) else [v]
+            for x in items:
+                if isinstance(x, str):
+                    out.append(x)
+                elif isinstance(x, dict):
+                    ids = x.get("record_ids")
+                    if isinstance(ids, list):
+                        out.extend(ids)
+                    elif x.get("record_id") or x.get("id"):
+                        out.append(x.get("record_id") or x.get("id"))
+            return [i for i in out if i]
+
+        tables = list_tables(token, app_token)
+        by_name = {t["name"]: t["table_id"]
+                   for t in tables.get("data", {}).get("items", [])}
+        st_tid = by_name.get("對帳單")
+        inv_tid = by_name.get("發票")
+        case_tid = by_name.get("個案主表")
+        cust_tid = by_name.get("客戶")
+        if not (st_tid and inv_tid and case_tid and cust_tid):
+            print(json.dumps({"stage": "generate-statements", "result": "REFUSED",
+                              "reason": "missing table",
+                              "tables": sorted(by_name)}, ensure_ascii=False))
+            return 1
+
+        def all_records(tid):
+            out, page_token = [], None
+            while True:
+                url = (f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}"
+                       f"/records?page_size=100")
+                if page_token:
+                    url += f"&page_token={page_token}"
+                res = call("GET", url, token)
+                if res.get("code") != 0:
+                    return None
+                d = res.get("data", {})
+                out.extend(d.get("items") or [])
+                if not d.get("has_more"):
+                    return out
+                page_token = d.get("page_token")
+
+        invoices = all_records(inv_tid)
+        cases = all_records(case_tid)
+        customers = all_records(cust_tid)
+        existing = all_records(st_tid)
+        if invoices is None or cases is None or customers is None or existing is None:
+            print(json.dumps({"stage": "generate-statements", "result": "FAILED",
+                              "reason": "list records failed"}, ensure_ascii=False))
+            return 1
+        case_map = {}
+        for r in cases:
+            f = r.get("fields") or {}
+            case_map[r["record_id"]] = {
+                "shipper": f.get("Shipper") or "",
+                "hawb": f.get("HAWB／HBL No.") or "",
+            }
+        cust_map = {}
+        for r in customers:
+            f = r.get("fields") or {}
+            key = norm(f.get("公司名稱"))
+            if key:
+                cust_map[key] = {
+                    "record_id": r["record_id"],
+                    "name": (f.get("公司名稱") or "").strip(),
+                    "address": (f.get("地址") or "").strip(),
+                    "contact": (f.get("聯絡人") or "").strip(),
+                }
+        # Existing statements for the target month: (customer, currency)
+        # already generated, and the max sequence number used.
+        have_keys = set()
+        max_n = 0
+        for r in existing:
+            f = r.get("fields") or {}
+            d = hkt_date(f.get("結算日期"))
+            if d is None or (d.year, d.month) != (ty, tmo):
+                continue
+            m = _re.fullmatch(r"STM-\d{6}-(\d+)", (f.get("對帳單編號") or "").strip())
+            if m:
+                max_n = max(max_n, int(m.group(1)))
+            for cid in link_ids(f.get("客戶")):
+                have_keys.add((cid, sel(f.get("貨幣")) or "HKD"))
+        groups = {}
+        unmatched, no_date, zero_total, not_customer = [], [], [], []
+        for r in invoices:
+            f = r.get("fields") or {}
+            inv_no = (f.get("Invoice No.") or "").strip()
+            if sel(f.get("發票類別")) != "客人發票":
+                continue
+            pay = sel(f.get("付款狀態"))
+            if pay and pay != "未收":
+                continue
+            total = to_num(f.get("Total"))
+            if total <= 0:
+                zero_total.append(inv_no)
+                continue
+            inv_date = hkt_date(f.get("Invoice Date"))
+            if inv_date is None:
+                no_date.append(inv_no)
+                continue
+            if inv_date > as_at:
+                continue
+            cids = link_ids(f.get("個案"))
+            case = case_map.get(cids[0]) if cids else None
+            if not case:
+                unmatched.append(inv_no)
+                continue
+            cust = cust_map.get(norm(case["shipper"]))
+            if not cust:
+                unmatched.append(inv_no)
+                continue
+            curr = sel(f.get("貨幣")) or "HKD"
+            key = (cust["record_id"], curr)
+            groups.setdefault(key, {"customer": cust, "currency": curr, "rows": []})
+            groups[key]["rows"].append({
+                "record_id": r["record_id"], "no": inv_no, "date": inv_date,
+                "hawb": (case["hawb"] or "").strip(), "total": total,
+            })
+        BUCKETS = ["當月未收", "上月未收", "兩個月前未收", "三個月前未收", "三個月以上未收"]
+        TRANSIENT = {429, 500, 502, 503, 504, 5000}
+
+        def create_with_retry(fields):
+            res = None
+            for _ in range(3):
+                res = call("POST",
+                           f"{BASE}/bitable/v1/apps/{app_token}/tables/{st_tid}/records",
+                           token, payload={"fields": fields})
+                if res.get("code") == 0 or res.get("code") not in TRANSIENT:
+                    return res
+                time.sleep(5)
+            return res
+
+        def detail_line(row):
+            d = row["date"]
+            dstr = f"{d.day}-{MONTHS[d.month - 1]}-{d.year}"
+            amt = f"{row['total']:,.2f}"
+            return " ".join(p for p in (dstr, row["no"], row["hawb"], amt) if p)
+
+        generated, skipped, failed = [], [], []
+        next_n = max_n + 1
+        for key in sorted(groups, key=lambda k: (groups[k]["customer"]["name"], k[1])):
+            g = groups[key]
+            cust, curr = g["customer"], g["currency"]
+            if key in have_keys:
+                skipped.append({"customer": cust["name"], "currency": curr,
+                                "reason": "already exists"})
+                continue
+            rows = sorted(g["rows"], key=lambda r: (r["date"], r["no"]))
+            buckets = [0.0] * 5
+            for row in rows:
+                diff = (as_at.year * 12 + as_at.month) - (row["date"].year * 12 + row["date"].month)
+                buckets[min(max(diff, 0), 4)] += row["total"]
+            total = round(sum(buckets), 2)
+            stmt_no = f"STM-{ty:04d}{tmo:02d}-{next_n:03d}"
+            fields = {
+                "對帳單編號": stmt_no,
+                "客戶": [cust["record_id"]],
+                "結算日期": hkt_ms(as_at),
+                "報告日期": hkt_ms(today),
+                "貨幣": curr,
+                "發票": [row["record_id"] for row in rows],
+                "對帳明細": "\n".join(detail_line(row) for row in rows),
+                "應收總額": total,
+                "客戶名稱": cust["name"],
+                "客戶地址": cust["address"],
+                "聯絡人": cust["contact"],
+                "狀態": "草稿",
+                "備註": f"每月自動生成（{today.isoformat()}），上月客戶發票。",
+            }
+            for name, val in zip(BUCKETS, buckets):
+                fields[name] = round(val, 2)
+            if dry:
+                generated.append({"statement_no": stmt_no, "customer": cust["name"],
+                                  "currency": curr, "total": total,
+                                  "invoices": len(rows), "record_id": None})
+                next_n += 1
+                continue
+            res = create_with_retry(fields)
+            if res.get("code") != 0:
+                failed.append({"statement_no": stmt_no, "customer": cust["name"],
+                               "code": res.get("code"), "msg": str(res.get("msg"))[:200]})
+                continue
+            rid = ((res.get("data") or {}).get("record") or {}).get("record_id")
+            generated.append({"statement_no": stmt_no, "customer": cust["name"],
+                              "currency": curr, "total": total,
+                              "invoices": len(rows), "record_id": rid})
+            next_n += 1
+        verified = None
+        total_rows = None
+        if not dry:
+            after = all_records(st_tid)
+            if after is not None:
+                total_rows = len(after)
+                have_nos = {(r.get("fields") or {}).get("對帳單編號") for r in after}
+                verified = sum(1 for g in generated
+                               if g["statement_no"] in have_nos)
+        print(json.dumps({"stage": "generate-statements",
+                          "month": f"{ty:04d}-{tmo:02d}",
+                          "as_at": as_at.isoformat(),
+                          "report_date": today.isoformat(),
+                          "dry_run": dry,
+                          "generated": generated, "skipped": skipped,
+                          "failed": failed, "unmatched": unmatched,
+                          "no_date": no_date, "zero_total": zero_total,
+                          "verified_created": verified,
+                          "statements_total": total_rows},
+                         ensure_ascii=False))
+        return 0 if not failed else 1
 
     print(f"unknown command: {cmd}")
     return 2
