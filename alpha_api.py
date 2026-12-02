@@ -3441,12 +3441,12 @@ def main():
                              ensure_ascii=False))
             return 1
         detail = "\n".join([
-            "8-Oct-2026 AML2610017 #82195 1,300.00",
-            "10-Oct-2026 AML2610018 #82167 1,088.65",
-            "16-Oct-2026 AML2610023 #90178 3,660.00",
-            "20-Oct-2026 AML2610040 #90709 5,213.00",
-            "20-Oct-2026 AML2610041 #90710 1,521.09",
-            "22-Oct-2026 AML2610050 1 PKG 702.00",
+            "8-Oct-2026  AML2610017   #82195            1,300.00                  1,300.00",
+            "10-Oct-2026 AML2610018   #82167            1,088.65                  2,388.65",
+            "16-Oct-2026 AML2610023   #90178            3,660.00                  6,048.65",
+            "20-Oct-2026 AML2610040   #90709            5,213.00                 11,261.65",
+            "20-Oct-2026 AML2610041   #90710            1,521.09                 12,782.74",
+            "22-Oct-2026 AML2610050   1 PKG               702.00                 13,484.74",
         ])
         fields = {
             "對帳單編號": STMT_NO,
@@ -3714,11 +3714,15 @@ def main():
                 time.sleep(5)
             return res
 
-        def detail_line(row):
+        # Fixed-width columns (monospace, matching the Protato statement layout):
+        # DATE 0-11 | INV. NO. 12-24 | PARTICULARS 25-38 | DR 39-50 | CR 51-63 | BALANCE 64-76
+        def detail_line(row, balance):
             d = row["date"]
             dstr = f"{d.day}-{MONTHS[d.month - 1]}-{d.year}"
             amt = f"{row['total']:,.2f}"
-            return " ".join(p for p in (dstr, row["no"], row["hawb"], amt) if p)
+            bal = f"{balance:,.2f}"
+            return (f"{dstr:<12}{row['no']:<13}{(row['hawb'] or ''):<14}"
+                    f"{amt:>12}{'':>13}{bal:>13}")
 
         generated, skipped, failed = [], [], []
         next_n = max_n + 1
@@ -3736,6 +3740,11 @@ def main():
                 buckets[min(max(diff, 0), 4)] += row["total"]
             total = round(sum(buckets), 2)
             stmt_no = f"STM-{ty:04d}{tmo:02d}-{next_n:03d}"
+            bal = 0.0
+            detail_lines = []
+            for row in rows:
+                bal += row["total"]
+                detail_lines.append(detail_line(row, bal))
             fields = {
                 "對帳單編號": stmt_no,
                 "客戶": [cust["record_id"]],
@@ -3743,7 +3752,7 @@ def main():
                 "報告日期": hkt_ms(today),
                 "貨幣": curr,
                 "發票": [row["record_id"] for row in rows],
-                "對帳明細": "\n".join(detail_line(row) for row in rows),
+                "對帳明細": "\n".join(detail_lines),
                 "應收總額": total,
                 "客戶名稱": cust["name"],
                 "客戶地址": cust["address"],
