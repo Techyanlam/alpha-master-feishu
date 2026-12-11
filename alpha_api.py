@@ -3976,6 +3976,69 @@ def main():
         }, ensure_ascii=False, indent=1))
         return 0
 
+    if cmd == "clear-quotations":
+        # Clear all test quotations (tblLS6eeBS9WUj9u) and test Nov statements
+        # (STM-202611-001, STM-202611-002) whose linked test invoices are cleared.
+        # Keeps STM-202610-001 (Protato template sample) and all master tables.
+        T_QUOTE = "tblLS6eeBS9WUj9u"
+        T_STMT = "tblcK4xAk2X1m6TN"
+
+        def all_records(tid):
+            out, page = [], None
+            while True:
+                u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100"
+                if page:
+                    u += f"&page_token={page}"
+                r = call("GET", u, token)
+                if r.get("code") != 0:
+                    return None, r
+                d = r.get("data", {})
+                out.extend(d.get("items") or [])
+                if d.get("has_more") and d.get("page_token"):
+                    page = d["page_token"]
+                else:
+                    return out, r
+
+        def batch_delete(tid, ids):
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                r = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/records/batch_delete",
+                         token, payload={"records": chunk})
+                if r.get("code") != 0:
+                    return r
+            return {"code": 0}
+
+        q_rows, qr = all_records(T_QUOTE)
+        s_rows, sr = all_records(T_STMT)
+        if q_rows is None or s_rows is None:
+            print(json.dumps({"stage": "clear-quotations", "error": "list_failed"}))
+            return 1
+        q_ids = [x["record_id"] for x in q_rows]
+        s_del_ids = [
+            x["record_id"] for x in s_rows
+            if str((x.get("fields") or {}).get("對帳單編號", "")).strip() in ("STM-202611-001", "STM-202611-002")
+        ]
+        if q_ids:
+            r1 = batch_delete(T_QUOTE, q_ids)
+            if r1.get("code") != 0:
+                print(json.dumps({"stage": "clear-quotations", "step": "delete_quotes", "code": r1.get("code")}))
+                return 1
+        if s_del_ids:
+            r2 = batch_delete(T_STMT, s_del_ids)
+            if r2.get("code") != 0:
+                print(json.dumps({"stage": "clear-quotations", "step": "delete_stmts", "code": r2.get("code")}))
+                return 1
+        q_after, _ = all_records(T_QUOTE)
+        s_after, _ = all_records(T_STMT)
+        print(json.dumps({
+            "stage": "clear-quotations",
+            "deleted_quotations": len(q_ids),
+            "remaining_quotations": len(q_after or []),
+            "deleted_test_statements": len(s_del_ids),
+            "remaining_statements": len(s_after or []),
+        }, ensure_ascii=False, indent=1))
+        return 0
+
     print(f"unknown command: {cmd}")
     return 2
 
