@@ -4039,6 +4039,33 @@ def main():
         }, ensure_ascii=False, indent=1))
         return 0
 
+    if cmd == "delete-test-customers-3":
+        # Authorized by Yan (2026-12-12): delete ABC company, TEST 2, Test3
+        T_CUST = "tblR42JpV1DVmhzo"
+        ids = ["reczz28cCXYF7Tj4", "reczz28cb0S8CPie", "reczz28d3VOQDv0p"]
+        r = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CUST}/records/batch_delete",
+                 token, payload={"records": ids})
+        if r.get("code") != 0:
+            print(json.dumps({"stage": "delete-test-customers-3", "code": r.get("code"), "msg": r.get("msg")}))
+            return 1
+        # Verify remaining count (zero PII)
+        out, page = [], None
+        while True:
+            u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CUST}/records?page_size=100"
+            if page:
+                u += f"&page_token={page}"
+            rg = call("GET", u, token)
+            if rg.get("code") != 0:
+                break
+            d = rg.get("data", {})
+            out.extend(d.get("items") or [])
+            if d.get("has_more") and d.get("page_token"):
+                page = d["page_token"]
+            else:
+                break
+        print(json.dumps({"stage": "delete-test-customers-3", "deleted": len(ids), "remaining_customers": len(out)}))
+        return 0
+
     print(f"unknown command: {cmd}")
     return 2
 
