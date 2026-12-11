@@ -3800,6 +3800,182 @@ def main():
                          ensure_ascii=False))
         return 0 if not failed else 1
 
+    if cmd == "diagnose-handover":
+        # Zero-PII read-only checks for handover items 12.1 (AMLA2612002 TERMINAL),
+        # 12.2 (AMLA2611014 counts/flags), 12.3 (AMQ2612004 status), and 12.6 table counts.
+        def all_records(tid):
+            out, page = [], None
+            while True:
+                u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100"
+                if page:
+                    u += f"&page_token={page}"
+                r = call("GET", u, token)
+                if r.get("code") != 0:
+                    return None, r
+                d = r.get("data", {})
+                out.extend(d.get("items") or [])
+                if d.get("has_more") and d.get("page_token"):
+                    page = d["page_token"]
+                else:
+                    return out, r
+
+        def sel(v):
+            if isinstance(v, str):
+                return v
+            if isinstance(v, dict):
+                return v.get("text") or v.get("value") or ""
+            if isinstance(v, list) and v:
+                return sel(v[0])
+            return ""
+
+        cases, _ = all_records("tbl1VaAfjwnbvk8j")
+        charges, _ = all_records("tbl7PZckSGYrAixj")
+        quotes, _ = all_records("tblLS6eeBS9WUj9u")
+        stmts, _ = all_records("tblcK4xAk2X1m6TN")
+        custs, _ = all_records("tblR42JpV1DVmhzo")
+        invs, _ = all_records("tblqo9FDkc2jD3tP")
+        books, _ = all_records("tbldUbIF5jqTGzOM")
+        docs, _ = all_records("tbl6Qr8jux6kxPiR")
+
+        ref_by_id = {r["record_id"]: sel(r.get("fields", {}).get("Reference No.")) for r in (cases or [])}
+        # 12.1: AMLA2612002 TERMINAL
+        term_rows = []
+        for r in (charges or []):
+            f = r.get("fields", {})
+            cids = []
+            lv = f.get("個案")
+            for x in (lv if isinstance(lv, list) else [lv]):
+                if isinstance(x, dict) and isinstance(x.get("record_ids"), list):
+                    cids.extend(x["record_ids"])
+                elif isinstance(x, str):
+                    cids.append(x)
+            refs = [ref_by_id.get(i, "") for i in cids]
+            if "AMLA2612002" in refs and "TERMINAL" in str(f.get("Charge 名稱", "")).upper():
+                term_rows.append({
+                    "record_id": r["record_id"],
+                    "name": f.get("Charge 名稱"),
+                    "curr": sel(f.get("Currency")),
+                    "price": f.get("PRICE"),
+                    "qty": f.get("QTY"),
+                    "rate": f.get("匯率"),
+                    "amount_hkd_raw": f.get("AMOUNT (HKD)"),
+                })
+        # 12.3: AMQ2612004
+        q2004 = None
+        for r in (quotes or []):
+            f = r.get("fields", {})
+            if sel(f.get("Quotation No.")) == "AMQ2612004":
+                linked = f.get("連結個案")
+                linked_cnt = 0
+                if isinstance(linked, list):
+                    for x in linked:
+                        if isinstance(x, dict) and isinstance(x.get("record_ids"), list):
+                            linked_cnt += len(x["record_ids"])
+                        elif isinstance(x, str):
+                            linked_cnt += 1
+                q2004 = {
+                    "record_id": r["record_id"],
+                    "no": "AMQ2612004",
+                    "status": sel(f.get("狀態")),
+                    "type": sel(f.get("報價類型")),
+                    "valid_until": f.get("有效期"),
+                    "linked_cases_count": linked_cnt,
+                    "has_file": bool(f.get("報價檔案")),
+                }
+        # 12.6: TEST customer check (only flag names containing TEST, no other customer names)
+        test_custs = []
+        for r in (custs or []):
+            nm = sel(r.get("fields", {}).get("公司名稱"))
+            if "test" in nm.lower():
+                test_custs.append({"record_id": r["record_id"], "name": nm})
+
+        print(json.dumps({
+            "stage": "diagnose-handover",
+            "counts": {
+                "cases": len(cases or []),
+                "charges": len(charges or []),
+                "invoices": len(invs or []),
+                "documents": len(docs or []),
+                "bookings": len(books or []),
+                "quotations": len(quotes or []),
+                "statements": len(stmts or []),
+                "customers": len(custs or []),
+            },
+            "amla2612002_terminal": term_rows,
+            "amq2612004": q2004,
+            "test_customers": test_custs,
+        }, ensure_ascii=False, indent=1))
+        return 0
+
+    if cmd == "test-invoice-doc":
+        # Handover 12.4: flip AMLA2611008 to 開票, wait up to 60s for Invoice (Doc)
+        # attachment on fldb4hHfzg, then restore original status.
+        T_CASE = "tbl1VaAfjwnbvk8j"
+        target_ref = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "AMLA2611008"
+        out, page = [], None
+        while True:
+            u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CASE}/records?page_size=100"
+            if page:
+                u += f"&page_token={page}"
+            r = call("GET", u, token)
+            if r.get("code") != 0:
+                print(json.dumps({"stage": "test-invoice-doc", "err": r}, ensure_ascii=False))
+                return 1
+            d = r.get("data", {})
+            out.extend(d.get("items") or [])
+            if d.get("has_more") and d.get("page_token"):
+                page = d["page_token"]
+            else:
+                break
+        rec = None
+        for x in out:
+            if str((x.get("fields") or {}).get("Reference No.", "")).strip() == target_ref:
+                rec = x
+                break
+        if not rec:
+            print(json.dumps({"stage": "test-invoice-doc", "error": "case_not_found", "ref": target_ref}))
+            return 1
+        rid = rec["record_id"]
+        f0 = rec.get("fields") or {}
+        orig_status = f0.get("狀態")
+        if isinstance(orig_status, dict):
+            orig_status = orig_status.get("text") or orig_status.get("value")
+        before_inv = f0.get("Invoice") or []
+        before_doc = f0.get("Invoice (Doc)") or []
+        # Flip to 開票
+        u_put = f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CASE}/records/{rid}"
+        r_set = call("PUT", u_put, token, payload={"fields": {"狀態": "開票"}})
+        if r_set.get("code") != 0:
+            print(json.dumps({"stage": "test-invoice-doc", "step": "set_status", "code": r_set.get("code"), "msg": r_set.get("msg")}))
+            return 1
+        after_inv, after_doc = before_inv, before_doc
+        waited = 0
+        for _ in range(6):
+            time.sleep(10)
+            waited += 10
+            r_get = call("GET", u_put, token)
+            if r_get.get("code") == 0:
+                f1 = ((r_get.get("data") or {}).get("record") or {}).get("fields") or {}
+                after_inv = f1.get("Invoice") or []
+                after_doc = f1.get("Invoice (Doc)") or []
+                if len(after_inv) > len(before_inv) or len(after_doc) > len(before_doc):
+                    break
+        # Restore original status
+        r_res = call("PUT", u_put, token, payload={"fields": {"狀態": orig_status}}) if orig_status else {"code": 0}
+        print(json.dumps({
+            "stage": "test-invoice-doc",
+            "ref": target_ref,
+            "record_id": rid,
+            "orig_status": orig_status,
+            "waited_sec": waited,
+            "invoice_before": len(before_inv) if isinstance(before_inv, list) else 0,
+            "invoice_after": len(after_inv) if isinstance(after_inv, list) else 0,
+            "invoice_doc_before": len(before_doc) if isinstance(before_doc, list) else 0,
+            "invoice_doc_after": len(after_doc) if isinstance(after_doc, list) else 0,
+            "restored": r_res.get("code") == 0,
+        }, ensure_ascii=False, indent=1))
+        return 0
+
     print(f"unknown command: {cmd}")
     return 2
 
