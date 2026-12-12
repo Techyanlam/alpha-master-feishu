@@ -4066,6 +4066,18 @@ def main():
         print(json.dumps({"stage": "delete-test-customers-3", "deleted": len(ids), "remaining_customers": len(out)}))
         return 0
 
+    if cmd == "add-user-email-field":
+        T_USER = "tblBn76L18113zSv"
+        rf = call("GET", f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_USER}/fields?page_size=100", token)
+        names = [x.get("field_name") for x in (rf.get("data", {}).get("items") or [])]
+        if "Email" in names:
+            print(json.dumps({"stage": "add-user-email-field", "status": "already_exists"}))
+            return 0
+        rc = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_USER}/fields",
+                  token, payload={"field_name": "Email", "type": 1})
+        print(json.dumps({"stage": "add-user-email-field", "code": rc.get("code"), "msg": rc.get("msg"), "field_id": (rc.get("data") or {}).get("field", {}).get("field_id")}))
+        return 0 if rc.get("code") == 0 else 1
+
     print(f"unknown command: {cmd}")
     return 2
 
