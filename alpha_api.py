@@ -3800,283 +3800,77 @@ def main():
                          ensure_ascii=False))
         return 0 if not failed else 1
 
-    if cmd == "diagnose-handover":
-        # Zero-PII read-only checks for handover items 12.1 (AMLA2612002 TERMINAL),
-        # 12.2 (AMLA2611014 counts/flags), 12.3 (AMQ2612004 status), and 12.6 table counts.
-        def all_records(tid):
-            out, page = [], None
-            while True:
-                u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100"
-                if page:
-                    u += f"&page_token={page}"
-                r = call("GET", u, token)
-                if r.get("code") != 0:
-                    return None, r
-                d = r.get("data", {})
-                out.extend(d.get("items") or [])
-                if d.get("has_more") and d.get("page_token"):
-                    page = d["page_token"]
-                else:
-                    return out, r
 
-        def sel(v):
+    if cmd == "reset-user-password":
+        # Reset one website user's password hash. Single arg, env-passed by
+        # the workflow and never echoed: "<username>|<pbkdf2$iter$salt$hash>".
+        # The plaintext temp password never reaches this script or the log;
+        # only its PBKDF2 hash is written. Prints no hash.
+        arg = sys.argv[3] if len(sys.argv) > 3 else ""
+        username, sep, pw_hash = arg.partition("|")
+        if not sep or not username or not pw_hash.startswith("pbkdf2$"):
+            print(json.dumps({"stage": "reset-user-password", "ok": False,
+                              "error": "bad_arg"}, ensure_ascii=False))
+            return 1
+        tables = list_tables(token, app_token)
+        by_name = {t["name"]: t["table_id"]
+                   for t in tables.get("data", {}).get("items", [])}
+        users_tid = by_name.get("使用者")
+        if not users_tid:
+            print(json.dumps({"stage": "reset-user-password", "ok": False,
+                              "error": "users_table_missing"},
+                             ensure_ascii=False))
+            return 1
+        rows, page_token = [], None
+        while True:
+            url = (f"{BASE}/bitable/v1/apps/{app_token}/tables/{users_tid}"
+                   f"/records?page_size=100")
+            if page_token:
+                url += f"&page_token={page_token}"
+            res = call("GET", url, token)
+            if res.get("code") != 0:
+                print(json.dumps({"stage": "reset-user-password", "ok": False,
+                                  "code": res.get("code"),
+                                  "msg": res.get("msg")}, ensure_ascii=False))
+                return 1
+            d = res.get("data", {})
+            rows.extend(d.get("items") or [])
+            if not d.get("has_more"):
+                break
+            page_token = d.get("page_token")
+
+        def text_val(v):
             if isinstance(v, str):
                 return v
-            if isinstance(v, dict):
-                return v.get("text") or v.get("value") or ""
-            if isinstance(v, list) and v:
-                return sel(v[0])
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                return v[0].get("text", "")
             return ""
 
-        cases, _ = all_records("tbl1VaAfjwnbvk8j")
-        charges, _ = all_records("tbl7PZckSGYrAixj")
-        quotes, _ = all_records("tblLS6eeBS9WUj9u")
-        stmts, _ = all_records("tblcK4xAk2X1m6TN")
-        custs, _ = all_records("tblR42JpV1DVmhzo")
-        invs, _ = all_records("tblqo9FDkc2jD3tP")
-        books, _ = all_records("tbldUbIF5jqTGzOM")
-        docs, _ = all_records("tbl6Qr8jux6kxPiR")
-
-        ref_by_id = {r["record_id"]: sel(r.get("fields", {}).get("Reference No.")) for r in (cases or [])}
-        # 12.1: AMLA2612002 TERMINAL
-        term_rows = []
-        for r in (charges or []):
-            f = r.get("fields", {})
-            cids = []
-            lv = f.get("個案")
-            for x in (lv if isinstance(lv, list) else [lv]):
-                if isinstance(x, dict) and isinstance(x.get("record_ids"), list):
-                    cids.extend(x["record_ids"])
-                elif isinstance(x, str):
-                    cids.append(x)
-            refs = [ref_by_id.get(i, "") for i in cids]
-            if "AMLA2612002" in refs and "TERMINAL" in str(f.get("Charge 名稱", "")).upper():
-                term_rows.append({
-                    "record_id": r["record_id"],
-                    "name": f.get("Charge 名稱"),
-                    "curr": sel(f.get("Currency")),
-                    "price": f.get("PRICE"),
-                    "qty": f.get("QTY"),
-                    "rate": f.get("匯率"),
-                    "amount_hkd_raw": f.get("AMOUNT (HKD)"),
-                })
-        # 12.3: AMQ2612004
-        q2004 = None
-        for r in (quotes or []):
-            f = r.get("fields", {})
-            if sel(f.get("Quotation No.")) == "AMQ2612004":
-                linked = f.get("連結個案")
-                linked_cnt = 0
-                if isinstance(linked, list):
-                    for x in linked:
-                        if isinstance(x, dict) and isinstance(x.get("record_ids"), list):
-                            linked_cnt += len(x["record_ids"])
-                        elif isinstance(x, str):
-                            linked_cnt += 1
-                q2004 = {
-                    "record_id": r["record_id"],
-                    "no": "AMQ2612004",
-                    "status": sel(f.get("狀態")),
-                    "type": sel(f.get("報價類型")),
-                    "valid_until": f.get("有效期"),
-                    "linked_cases_count": linked_cnt,
-                    "has_file": bool(f.get("報價檔案")),
-                }
-        # 12.6: TEST customer check (only flag names containing TEST, no other customer names)
-        test_custs = []
-        for r in (custs or []):
-            nm = sel(r.get("fields", {}).get("公司名稱"))
-            if "test" in nm.lower():
-                test_custs.append({"record_id": r["record_id"], "name": nm})
-
-        print(json.dumps({
-            "stage": "diagnose-handover",
-            "counts": {
-                "cases": len(cases or []),
-                "charges": len(charges or []),
-                "invoices": len(invs or []),
-                "documents": len(docs or []),
-                "bookings": len(books or []),
-                "quotations": len(quotes or []),
-                "statements": len(stmts or []),
-                "customers": len(custs or []),
-            },
-            "amla2612002_terminal": term_rows,
-            "amq2612004": q2004,
-            "test_customers": test_custs,
-        }, ensure_ascii=False, indent=1))
-        return 0
-
-    if cmd == "test-invoice-doc":
-        # Handover 12.4: flip AMLA2611008 to 開票, wait up to 60s for Invoice (Doc)
-        # attachment on fldb4hHfzg, then restore original status.
-        T_CASE = "tbl1VaAfjwnbvk8j"
-        target_ref = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "AMLA2611008"
-        out, page = [], None
-        while True:
-            u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CASE}/records?page_size=100"
-            if page:
-                u += f"&page_token={page}"
-            r = call("GET", u, token)
-            if r.get("code") != 0:
-                print(json.dumps({"stage": "test-invoice-doc", "err": r}, ensure_ascii=False))
-                return 1
-            d = r.get("data", {})
-            out.extend(d.get("items") or [])
-            if d.get("has_more") and d.get("page_token"):
-                page = d["page_token"]
-            else:
+        target = None
+        for r in rows:
+            f = r.get("fields") or {}
+            if text_val(f.get("Username")).strip().lower() == username.strip().lower():
+                target = r
                 break
-        rec = None
-        for x in out:
-            if str((x.get("fields") or {}).get("Reference No.", "")).strip() == target_ref:
-                rec = x
-                break
-        if not rec:
-            print(json.dumps({"stage": "test-invoice-doc", "error": "case_not_found", "ref": target_ref}))
+        if not target:
+            print(json.dumps({"stage": "reset-user-password", "ok": False,
+                              "error": "user_not_found", "username": username},
+                             ensure_ascii=False))
             return 1
-        rid = rec["record_id"]
-        f0 = rec.get("fields") or {}
-        orig_status = f0.get("狀態")
-        if isinstance(orig_status, dict):
-            orig_status = orig_status.get("text") or orig_status.get("value")
-        before_inv = f0.get("Invoice") or []
-        before_doc = f0.get("Invoice (Doc)") or []
-        # Flip to 開票
-        u_put = f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CASE}/records/{rid}"
-        r_set = call("PUT", u_put, token, payload={"fields": {"狀態": "開票"}})
-        if r_set.get("code") != 0:
-            print(json.dumps({"stage": "test-invoice-doc", "step": "set_status", "code": r_set.get("code"), "msg": r_set.get("msg")}))
-            return 1
-        after_inv, after_doc = before_inv, before_doc
-        waited = 0
-        for _ in range(6):
-            time.sleep(10)
-            waited += 10
-            r_get = call("GET", u_put, token)
-            if r_get.get("code") == 0:
-                f1 = ((r_get.get("data") or {}).get("record") or {}).get("fields") or {}
-                after_inv = f1.get("Invoice") or []
-                after_doc = f1.get("Invoice (Doc)") or []
-                if len(after_inv) > len(before_inv) or len(after_doc) > len(before_doc):
-                    break
-        # Restore original status
-        r_res = call("PUT", u_put, token, payload={"fields": {"狀態": orig_status}}) if orig_status else {"code": 0}
-        print(json.dumps({
-            "stage": "test-invoice-doc",
-            "ref": target_ref,
-            "record_id": rid,
-            "orig_status": orig_status,
-            "waited_sec": waited,
-            "invoice_before": len(before_inv) if isinstance(before_inv, list) else 0,
-            "invoice_after": len(after_inv) if isinstance(after_inv, list) else 0,
-            "invoice_doc_before": len(before_doc) if isinstance(before_doc, list) else 0,
-            "invoice_doc_after": len(after_doc) if isinstance(after_doc, list) else 0,
-            "restored": r_res.get("code") == 0,
-        }, ensure_ascii=False, indent=1))
-        return 0
-
-    if cmd == "clear-quotations":
-        # Clear all test quotations (tblLS6eeBS9WUj9u) and test Nov statements
-        # (STM-202611-001, STM-202611-002) whose linked test invoices are cleared.
-        # Keeps STM-202610-001 (Protato template sample) and all master tables.
-        T_QUOTE = "tblLS6eeBS9WUj9u"
-        T_STMT = "tblcK4xAk2X1m6TN"
-
-        def all_records(tid):
-            out, page = [], None
-            while True:
-                u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/records?page_size=100"
-                if page:
-                    u += f"&page_token={page}"
-                r = call("GET", u, token)
-                if r.get("code") != 0:
-                    return None, r
-                d = r.get("data", {})
-                out.extend(d.get("items") or [])
-                if d.get("has_more") and d.get("page_token"):
-                    page = d["page_token"]
-                else:
-                    return out, r
-
-        def batch_delete(tid, ids):
-            for i in range(0, len(ids), 500):
-                chunk = ids[i:i + 500]
-                r = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{tid}/records/batch_delete",
-                         token, payload={"records": chunk})
-                if r.get("code") != 0:
-                    return r
-            return {"code": 0}
-
-        q_rows, qr = all_records(T_QUOTE)
-        s_rows, sr = all_records(T_STMT)
-        if q_rows is None or s_rows is None:
-            print(json.dumps({"stage": "clear-quotations", "error": "list_failed"}))
-            return 1
-        q_ids = [x["record_id"] for x in q_rows]
-        s_del_ids = [
-            x["record_id"] for x in s_rows
-            if str((x.get("fields") or {}).get("對帳單編號", "")).strip() in ("STM-202611-001", "STM-202611-002")
-        ]
-        if q_ids:
-            r1 = batch_delete(T_QUOTE, q_ids)
-            if r1.get("code") != 0:
-                print(json.dumps({"stage": "clear-quotations", "step": "delete_quotes", "code": r1.get("code")}))
-                return 1
-        if s_del_ids:
-            r2 = batch_delete(T_STMT, s_del_ids)
-            if r2.get("code") != 0:
-                print(json.dumps({"stage": "clear-quotations", "step": "delete_stmts", "code": r2.get("code")}))
-                return 1
-        q_after, _ = all_records(T_QUOTE)
-        s_after, _ = all_records(T_STMT)
-        print(json.dumps({
-            "stage": "clear-quotations",
-            "deleted_quotations": len(q_ids),
-            "remaining_quotations": len(q_after or []),
-            "deleted_test_statements": len(s_del_ids),
-            "remaining_statements": len(s_after or []),
-        }, ensure_ascii=False, indent=1))
-        return 0
-
-    if cmd == "delete-test-customers-3":
-        # Authorized by Yan (2026-12-12): delete ABC company, TEST 2, Test3
-        T_CUST = "tblR42JpV1DVmhzo"
-        ids = ["reczz28cCXYF7Tj4", "reczz28cb0S8CPie", "reczz28d3VOQDv0p"]
-        r = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CUST}/records/batch_delete",
-                 token, payload={"records": ids})
-        if r.get("code") != 0:
-            print(json.dumps({"stage": "delete-test-customers-3", "code": r.get("code"), "msg": r.get("msg")}))
-            return 1
-        # Verify remaining count (zero PII)
-        out, page = [], None
-        while True:
-            u = f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_CUST}/records?page_size=100"
-            if page:
-                u += f"&page_token={page}"
-            rg = call("GET", u, token)
-            if rg.get("code") != 0:
-                break
-            d = rg.get("data", {})
-            out.extend(d.get("items") or [])
-            if d.get("has_more") and d.get("page_token"):
-                page = d["page_token"]
-            else:
-                break
-        print(json.dumps({"stage": "delete-test-customers-3", "deleted": len(ids), "remaining_customers": len(out)}))
-        return 0
-
-    if cmd == "add-user-email-field":
-        T_USER = "tblBn76L18113zSv"
-        rf = call("GET", f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_USER}/fields?page_size=100", token)
-        names = [x.get("field_name") for x in (rf.get("data", {}).get("items") or [])]
-        if "Email" in names:
-            print(json.dumps({"stage": "add-user-email-field", "status": "already_exists"}))
-            return 0
-        rc = call("POST", f"{BASE}/bitable/v1/apps/{app_token}/tables/{T_USER}/fields",
-                  token, payload={"field_name": "Email", "type": 1})
-        print(json.dumps({"stage": "add-user-email-field", "code": rc.get("code"), "msg": rc.get("msg"), "field_id": (rc.get("data") or {}).get("field", {}).get("field_id")}))
-        return 0 if rc.get("code") == 0 else 1
+        rid = target.get("record_id")
+        res = call("PUT",
+                   f"{BASE}/bitable/v1/apps/{app_token}/tables/{users_tid}/records/{rid}",
+                   token, payload={"fields": {
+                       "密碼雜湊": pw_hash,
+                       "需改密碼": True,
+                       "保安狀態": json.dumps({"f": 0, "l": 0}),
+                       "啟用": True,
+                   }})
+        ok = res.get("code") == 0
+        print(json.dumps({"stage": "reset-user-password", "ok": ok,
+                          "username": username, "record_id": rid,
+                          "code": res.get("code")}, ensure_ascii=False))
+        return 0 if ok else 1
 
     print(f"unknown command: {cmd}")
     return 2
